@@ -1,0 +1,30 @@
+{
+  "tariff": {
+    "source": "Mahavitaran (MSEDCL) LT I Residential, rates from 01-04-2026",
+    "householdUnitsPerMonth": 50,
+    "slabs": [
+      { "upTo": 100,    "energy": 3.96,  "fuel": 0.25 },
+      { "upTo": 300,    "energy": 10.80, "fuel": 0.45 },
+      { "upTo": 500,    "energy": 15.03, "fuel": 0.65 },
+      { "upTo": 999999, "energy": 17.53, "fuel": 0.70 }
+    ],
+    "wheelingPerUnit": 1.60,
+    "dutyPercent": 16
+  },
+  "watts": {
+    "cpuIdle": 2,
+    "cpuMax": 20,
+    "screenMin": 1.0,
+    "screenMax": 4.5,
+    "restOfLaptop": 4.0,
+    "nvidiaActive": 3.0,
+    "nvidiaMax": 23.0,
+    "chargerEfficiency": 0.88,
+    "monitors": { "BenQ GW2490": 20 },
+    "otherMonitor": 25,
+    "monitorAsleep": 0.5,
+    "usb": { "2.4G Wireless": 0.1, "HP Wide Vision HD Camera": 0 },
+    "usbStorage": 2.5,
+    "otherUsb": 0.5
+  }
+}

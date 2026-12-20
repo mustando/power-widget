@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Laptop power dashboard</title>
+<style>
+  :root { --page:#f9f9f9; --surface:#ffffff; --ink:#191919; --ink2:#666666; --grid:#e7e7e7; --axis:#c2c2c2; --series:#257de0; color-scheme:light dark; }
+  @media (prefers-color-scheme: dark) {
+    :root { --page:#0b0b0b; --surface:#191919; --ink:#efefef; --ink2:#9c9c9c; --grid:#303030; --axis:#474747; --series:#338ced; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--page); color:var(--ink); font:14px/1.45 "Segoe UI",system-ui,sans-serif; }
+  main { max-width:1040px; margin:0 auto; padding:28px 20px 48px; }
+  h1 { font-size:22px; margin:0; } h2 { font-size:15px; margin:0; }
+  .muted { color:var(--ink2); }
+  .card { background:var(--surface); border:1px solid var(--grid); border-radius:12px; padding:16px 18px; }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; margin:20px 0; }
+  .tile b { display:block; font-size:28px; font-weight:600; margin:2px 0; }
+  .filters { display:flex; gap:12px; flex-wrap:wrap; align-items:center; margin:0 0 12px; }
+  select, button { font:inherit; color:var(--ink); background:var(--surface); border:1px solid var(--axis); border-radius:8px; padding:6px 12px; }
+  button { cursor:pointer; } button[aria-pressed=true] { background:var(--ink); color:var(--surface); border-color:var(--ink); }
+  .stack { display:grid; gap:12px; }
+  svg { display:block; width:100%; margin-top:8px; overflow:visible; }
+  svg text { fill:var(--ink2); font-size:11px; font-variant-numeric:tabular-nums; }
+  svg text.cap { fill:var(--ink); font-weight:600; }
+  .bar { fill:var(--series); } .hit { fill:transparent; outline:none; }
+  .hit:hover + .bar, .hit:focus + .bar { opacity:.75; }
+  .scroll { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; margin-top:8px; font-variant-numeric:tabular-nums; }
+  th, td { text-align:right; padding:7px 8px; border-bottom:1px solid var(--grid); } th { color:var(--ink2); font-weight:500; }
+  th:first-child, td:first-child { text-align:left; }
+  tfoot td { font-weight:600; border-bottom:0; }
+  #tip { position:fixed; pointer-events:none; background:var(--ink); color:var(--surface); border-radius:8px; padding:7px 10px; font-size:12px; white-space:pre; display:none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Laptop power dashboard</h1>
+  <div class="muted" id="sub">Waiting for data. Start Power Widget, then give it a few minutes.</div>
+  <div id="content" hidden>
+    <div class="tiles" id="tiles"></div>
+    <div class="filters">
+      <label>Month <select id="month"></select></label>
+      <span role="group" aria-label="Show charts in">
+        <button data-m="rs" aria-pressed="true">Cost (₹)</button>
+        <button data-m="kwh" aria-pressed="false">Units (kWh)</button>
+      </span>
+    </div>
+    <div class="stack">
+      <section class="card"><h2 id="dayTitle"></h2><div id="dayChart"></div></section>
+      <section class="card"><h2 id="monTitle"></h2><div id="monChart"></div></section>
+      <section class="card scroll"><h2 id="dayTabTitle"></h2><table id="dayTab"></table></section>
+      <section class="card scroll"><h2>All months</h2><table id="monTab"></table></section>
+    </div>
+    <p class="muted" id="note"></p>
+  </div>
+</main>
+<div id="tip"></div>
+<script>
+const $ = id => document.getElementById(id);
+const rs = v => '₹' + v.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const un = v => v.toFixed(3) + ' units';
+const pad = n => String(n).padStart(2, '0');
+const key = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const local = k => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d || 1); };
+const monthName = (k, month = 'long') => local(k).toLocaleDateString('en-IN', { month, year: 'numeric' });
+const dayName = k => local(k).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' });
+let metric = 'rs', month = null;
+
+function chart(el, items, label) {
+  const W = Math.max(300, el.clientWidth), H = 220, L = 48, B = 24, T = 18, w = W - L, h = H - T - B;
+  const max = Math.max(...items.map(i => i[metric]));
+  const raw = (max || 1) / 4, mag = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 2.5, 5, 10].map(s => s * mag).find(s => s >= raw - 1e-12), n = Math.max(1, Math.ceil(max / step - 1e-9));
+  const dec = Math.max(0, -Math.floor(Math.log10(step) + 1e-9)) + (Math.abs(step / mag - 2.5) < 1e-9 ? 1 : 0);
+  const y = v => T + h - v / (step * n) * h, band = w / items.length, bw = Math.min(24, band * .7);
+  const every = Math.ceil(items.length / Math.floor(w / 46));
+  let s = `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="group" aria-label="${label}">`;
+  for (let i = 0; i <= n; i++) {
+    const v = step * i;
+    s += `<line x1="${L}" x2="${W}" y1="${y(v)}" y2="${y(v)}" stroke="var(${i ? '--grid' : '--axis'})"/>` +
+         `<text x="${L - 8}" y="${y(v) + 4}" text-anchor="end">${metric === 'rs' ? '₹' : ''}${v.toFixed(dec)}</text>`;
+  }
+  const peak = items.findIndex(i => max > 0 && i[metric] === max);
+  items.forEach((it, i) => {
+    const x = L + band * i + (band - bw) / 2, top = y(it[metric]), hgt = T + h - top, r = Math.min(4, hgt);
+    s += `<rect class="hit" x="${L + band * i}" y="${T}" width="${band}" height="${h}" data-i="${i}" ${it[metric] ? 'tabindex="0"' : ''} role="img" aria-label="${it.name}: ${rs(it.rs)}, ${un(it.kwh)}"/>`;
+    if (hgt > 0) s += `<path class="bar" pointer-events="none" d="M${x},${T + h}V${top + r}q0,${-r} ${r},${-r}H${x + bw - r}q${r},0 ${r},${r}V${T + h}z"/>`;
+    if (i === peak) s += `<text class="cap" x="${x + bw / 2}" y="${top - 5}" text-anchor="middle">${metric === 'rs' ? rs(max) : max.toFixed(3)}</text>`;
+    if (i % every === 0) s += `<text x="${x + bw / 2}" y="${H - 6}" text-anchor="middle">${it.tick}</text>`;
+  });
+  el.innerHTML = s + '</svg>';
+  el.querySelectorAll('.hit').forEach(r => {
+    const it = items[r.dataset.i];
+    const show = (x, y) => {
+      const t = $('tip'); t.textContent = `${it.name}\n${rs(it.rs)}\n${un(it.kwh)}`; t.style.display = 'block';
+      t.style.left = Math.min(x + 12, innerWidth - t.offsetWidth - 8) + 'px'; t.style.top = Math.max(8, y - t.offsetHeight - 10) + 'px';
+    };
+    r.onmousemove = e => show(e.clientX, e.clientY);
+    r.onfocus = () => { const b = r.getBoundingClientRect(); show(b.left, b.top + 60); };
+    r.onmouseleave = r.onblur = () => $('tip').style.display = 'none';
+  });
+}
+
+function table(el, first, rows) {
+  const t = rows.reduce((a, r) => ({ kwh: a.kwh + r.kwh, rs: a.rs + r.rs }), { kwh: 0, rs: 0 });
+  el.innerHTML = `<thead><tr><th>${first}</th><th>Units (kWh)</th><th>Cost</th></tr></thead><tbody>` +
+    rows.map(r => `<tr><td>${r.name}</td><td>${r.kwh.toFixed(3)}</td><td>${rs(r.rs)}</td></tr>`).join('') +
+    `</tbody><tfoot><tr><td>Total</td><td>${t.kwh.toFixed(3)}</td><td>${rs(t.rs)}</td></tr></tfoot>`;
+}
+
+function render() {
+  const data = window.POWER_USAGE;
+  if (!data || !Object.keys(data.days).length) return;
+  $('content').hidden = false;
+  const days = data.days, keys = Object.keys(days).sort(), today = key(new Date()), thisMonth = today.slice(0, 7);
+  const zero = { kwh: 0, rs: 0 };
+  const months = {};
+  keys.forEach(k => { const m = months[k.slice(0, 7)] ??= { kwh: 0, rs: 0 }; m.kwh += days[k].kwh; m.rs += days[k].rs; });
+  const mk = Object.keys(months).sort();
+  if (!month || !months[month]) month = mk[mk.length - 1];
+  $('month').innerHTML = mk.slice().reverse().map(m => `<option value="${m}" ${m === month ? 'selected' : ''}>${monthName(m)}</option>`).join('');
+
+  // Pace uses complete days only: the first day of logging and today are both partial
+  const full = [];
+  for (let d = local(keys[0]); d.setDate(d.getDate() + 1), key(d) < today;) full.push(days[key(d)] || zero);
+  const recent = full.slice(-30), now = new Date(), t = days[today] || zero, m = months[thisMonth] || zero;
+  const avg = f => recent.reduce((a, d) => a + d[f], 0) / recent.length;
+  const left = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate() - now.getDate();
+  const ready = recent.length >= 3;
+  const est = f => m[f] - t[f] + Math.max(t[f], avg(f)) + avg(f) * left;
+  const tile = (l, v, s) => `<div class="card tile"><span class="muted">${l}</span><b>${v}</b><span class="muted">${s}</span></div>`;
+  $('tiles').innerHTML = tile('Today', rs(t.rs), un(t.kwh)) + tile('This month so far', rs(m.rs), un(m.kwh)) +
+    (ready ? tile('Daily average', rs(avg('rs')), un(avg('kwh'))) + tile('Expected this month', rs(est('rs')), un(est('kwh')))
+           : tile('Daily average', '–', 'Needs 3 full days of logging') + tile('Expected this month', '–', 'Needs 3 full days of logging'));
+
+  const word = metric === 'rs' ? 'Cost' : 'Units';
+  const last = new Date(+month.slice(0, 4), +month.slice(5), 0).getDate();
+  const dayItems = Array.from({ length: last }, (_, i) => { const k = `${month}-${pad(i + 1)}`; return { name: dayName(k), tick: i + 1, ...(days[k] || zero) }; });
+  $('dayTitle').textContent = `${word} per day, ${monthName(month)}`;
+  chart($('dayChart'), dayItems, $('dayTitle').textContent);
+  const monItems = [];
+  for (let i = 11; i >= 0; i--) {
+    const k = key(new Date(now.getFullYear(), now.getMonth() - i, 1)).slice(0, 7);
+    monItems.push({ name: monthName(k), tick: local(k).toLocaleDateString('en-IN', { month: 'short' }), ...(months[k] || zero) });
+  }
+  $('monTitle').textContent = `${word} per month, last 12 months`;
+  chart($('monChart'), monItems, $('monTitle').textContent);
+  $('dayTabTitle').textContent = `Days in ${monthName(month)}`;
+  table($('dayTab'), 'Day', keys.filter(k => k.startsWith(month)).reverse().map(k => ({ name: dayName(k), ...days[k] })));
+  table($('monTab'), 'Month', mk.slice().reverse().map(k => ({ name: monthName(k), ...months[k] })));
+  $('sub').textContent = `Logging since ${local(keys[0]).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' })}. Last saved ${data.saved}.`;
+  $('note').textContent = `Estimates from Power Widget. Current rate ${rs(data.rate)} per unit including duty, without the fixed monthly charge.`;
+}
+
+// A page opened from disk may not fetch files, but it may load a script, so the widget writes its log as one
+function load() {
+  const s = document.createElement('script');
+  s.src = 'usage.js?' + Date.now();
+  s.onload = () => { render(); s.remove(); };
+  s.onerror = () => s.remove();
+  document.head.append(s);
+}
+$('month').onchange = e => { month = e.target.value; render(); };
+document.querySelectorAll('[data-m]').forEach(b => b.onclick = () => {
+  metric = b.dataset.m;
+  document.querySelectorAll('[data-m]').forEach(x => x.setAttribute('aria-pressed', x === b));
+  render();
+});
+addEventListener('resize', render);
+load();
+setInterval(load, 60000);
+</script>
+</body>
+</html>
