@@ -1,6 +1,8 @@
 # Desktop power widget. Rates and wattage assumptions live in config.json; running totals in usage.json.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
+# Draw without the graphics card, so the widget never holds the NVIDIA GPU (it blocked display mode switches)
+[System.Windows.Media.RenderOptions]::ProcessRenderMode = [System.Windows.Interop.RenderMode]::SoftwareOnly
 
 # Two copies would both write usage.json
 $mutex = New-Object Threading.Mutex($false, 'Local\PowerWidget')
