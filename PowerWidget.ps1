@@ -219,11 +219,15 @@ $sampler = {
             if ($dt -lt 30) {
                 $kwh = $total * $dt / 3600000
                 $days[$today].kwh += $kwh
-                $days[$today].rs += $kwh * $rate
             }
+            # The whole current month is priced at today's rate, so a new slab in config.json applies to all of it.
+            # Earlier months keep the cost they were saved with.
             $monthKwh = 0; $monthRs = 0
-            foreach ($d in $days.Keys) {
-                if ($d.StartsWith($today.Substring(0, 7))) { $monthKwh += $days[$d].kwh; $monthRs += $days[$d].rs }
+            foreach ($d in @($days.Keys)) {
+                if ($d.StartsWith($today.Substring(0, 7))) {
+                    $days[$d].rs = $days[$d].kwh * $rate
+                    $monthKwh += $days[$d].kwh; $monthRs += $days[$d].rs
+                }
             }
 
             $shared.Error = $null
