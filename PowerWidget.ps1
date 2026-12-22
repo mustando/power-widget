@@ -1,38 +1,57 @@
 # Desktop power widget. Rates and wattage assumptions live in config.json; running totals in usage.json.
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
-# Draw without the graphics card, so the widget never holds the NVIDIA GPU (it blocked display mode switches)
-[System.Windows.Media.RenderOptions]::ProcessRenderMode = [System.Windows.Interop.RenderMode]::SoftwareOnly
+# Windows Forms draws with GDI only. WPF loaded the graphics driver even in software mode,
+# and that held the NVIDIA GPU and blocked its display mode switch.
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
 # Two copies would both write usage.json
 $mutex = New-Object Threading.Mutex($false, 'Local\PowerWidget')
 if (-not $mutex.WaitOne(0)) { exit }
 
-Add-Type -ReferencedAssemblies System, PresentationCore, WindowsBase -TypeDefinition @'
+Add-Type -ReferencedAssemblies System, System.Windows.Forms, System.Drawing -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Windows.Interop;
+using System.Windows.Forms;
 
 public static class PwNative {
+    public static volatile bool DisplayOn = true;
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+
+public class PwForm : Form {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] static extern IntPtr SetWindowLongPtr(IntPtr h, int index, IntPtr value);
     [DllImport("user32.dll")] static extern IntPtr RegisterPowerSettingNotification(IntPtr h, ref Guid setting, int flags);
+    [DllImport("user32.dll")] static extern bool ReleaseCapture();
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int value, int size);
 
-    public static volatile bool DisplayOn = true;
+    public PwForm() {
+        FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual;
+        DoubleBuffered = true;
+    }
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override CreateParams CreateParams { get { var p = base.CreateParams; p.ExStyle |= 0x80; return p; } }   // no Alt+Tab entry
 
-    // Owned by the desktop window, so "Show desktop" (Win+D) does not hide the widget
-    public static void Attach(IntPtr hwnd) {
-        SetWindowLongPtr(hwnd, -8, FindWindow("Progman", null));
-        HwndSource.FromHwnd(hwnd).AddHook(Hook);
+    protected override void OnHandleCreated(EventArgs e) {
+        base.OnHandleCreated(e);
+        // Owned by the desktop window, so "Show desktop" (Win+D) does not hide the widget
+        SetWindowLongPtr(Handle, -8, FindWindow("Progman", null));
+        int round = 2; DwmSetWindowAttribute(Handle, 33, ref round, 4);   // Windows 11 rounded corners
         Guid displayState = new Guid("6fe69556-704a-47a0-8f24-c28d936fda47");
-        RegisterPowerSettingNotification(hwnd, ref displayState, 0);
+        RegisterPowerSettingNotification(Handle, ref displayState, 0);
     }
 
-    static IntPtr Hook(IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled) {
-        if (msg == 0x218 && w.ToInt64() == 0x8013) DisplayOn = Marshal.ReadInt32(l, 20) != 0;
-        return IntPtr.Zero;
+    protected override void OnMouseDown(MouseEventArgs e) {
+        base.OnMouseDown(e);
+        if (e.Button == MouseButtons.Left) { ReleaseCapture(); SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero); }   // drag by any point
+    }
+
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x218 && m.WParam.ToInt64() == 0x8013) PwNative.DisplayOn = Marshal.ReadInt32(m.LParam, 20) != 0;
+        base.WndProc(ref m);
     }
 }
 
@@ -229,103 +248,96 @@ $worker = [PowerShell]::Create()
 $job = $worker.BeginInvoke()
 
 # ---- Window ----
-[xml]$xaml = @'
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Power Widget" Width="290" SizeToContent="Height" WindowStyle="None" ResizeMode="NoResize"
-        AllowsTransparency="True" Background="Transparent" ShowInTaskbar="False" ShowActivated="False"
-        FontFamily="Segoe UI" FontSize="12" Foreground="#E6E9EF">
-  <Border CornerRadius="14" Background="#F0171B24" BorderBrush="#2E3644" BorderThickness="1" Padding="16,12">
-    <StackPanel>
-      <TextBlock x:Name="Model" Foreground="#93A0B4" FontSize="11" TextTrimming="CharacterEllipsis"/>
-      <StackPanel Orientation="Horizontal">
-        <TextBlock x:Name="Watts" Text="--" FontSize="38" FontWeight="SemiBold" Foreground="#FFC857"/>
-        <TextBlock Text=" W" FontSize="18" VerticalAlignment="Bottom" Margin="0,0,0,7" Foreground="#FFC857"/>
-        <TextBlock x:Name="State" VerticalAlignment="Bottom" Margin="10,0,0,9" Foreground="#93A0B4" Text="starting..."/>
-      </StackPanel>
-      <Grid Margin="0,6,0,8">
-        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
-        <StackPanel>
-          <TextBlock Text="Today" Foreground="#93A0B4"/>
-          <TextBlock x:Name="TodayRs" FontSize="18" FontWeight="SemiBold"/>
-          <TextBlock x:Name="TodayUnits" Foreground="#93A0B4"/>
-        </StackPanel>
-        <StackPanel Grid.Column="1">
-          <TextBlock Text="This month" Foreground="#93A0B4"/>
-          <TextBlock x:Name="MonthRs" FontSize="18" FontWeight="SemiBold"/>
-          <TextBlock x:Name="MonthUnits" Foreground="#93A0B4"/>
-        </StackPanel>
-      </Grid>
-      <Border Height="1" Background="#2E3644" Margin="0,0,0,6"/>
-      <StackPanel x:Name="Rows"/>
-      <TextBlock x:Name="Footer" Foreground="#93A0B4" FontSize="11" Margin="0,8,0,0" TextWrapping="Wrap"/>
-    </StackPanel>
-  </Border>
-</Window>
-'@
-$window = [Windows.Markup.XamlReader]::Load((New-Object Xml.XmlNodeReader $xaml))
-$ui = @{}
-foreach ($n in 'Model', 'Watts', 'State', 'TodayRs', 'TodayUnits', 'MonthRs', 'MonthUnits', 'Rows', 'Footer') { $ui[$n] = $window.FindName($n) }
+[void][PwNative]::SetProcessDPIAware()
+$form = New-Object PwForm
+$form.Text = 'Power Widget'
+$form.BackColor = [Drawing.ColorTranslator]::FromHtml('#171B24')
+$form.Opacity = 0.94
 $rupee = [string][char]0x20B9
-$ui.Model.Text = (Get-CimInstance Win32_ComputerSystem).Model
+$model = (Get-CimInstance Win32_ComputerSystem).Model
+$k = $form.CreateGraphics().DpiX / 96   # pixels per dp on this screen
+$form.Width = [int](290 * $k); $form.Height = [int](200 * $k)
 
-function Add-Row($label, $watts) {
-    $row = New-Object Windows.Controls.DockPanel
-    $value = New-Object Windows.Controls.TextBlock
-    $value.Text = if ($watts -is [string]) { $watts } else { '{0:0.0} W' -f $watts }
-    [Windows.Controls.DockPanel]::SetDock($value, 'Right')
-    $text = New-Object Windows.Controls.TextBlock
-    $text.Text = $label; $text.TextTrimming = 'CharacterEllipsis'; $text.Margin = '0,1,8,1'
-    [void]$row.Children.Add($value); [void]$row.Children.Add($text)
-    [void]$ui.Rows.Children.Add($row)
+$ink = [Drawing.ColorTranslator]::FromHtml('#E6E9EF'); $soft = [Drawing.ColorTranslator]::FromHtml('#93A0B4')
+$gold = [Drawing.ColorTranslator]::FromHtml('#FFC857'); $line = [Drawing.ColorTranslator]::FromHtml('#2E3644')
+$f11 = New-Object Drawing.Font('Segoe UI', 8.25); $f12 = New-Object Drawing.Font('Segoe UI', 9)
+$f18 = New-Object Drawing.Font('Segoe UI Semibold', 13.5); $f38 = New-Object Drawing.Font('Segoe UI Semibold', 28.5)
+$fw = New-Object Drawing.Font('Segoe UI', 13.5)
+$one = [Windows.Forms.TextFormatFlags]'NoPadding, SingleLine, EndEllipsis'
+$wrap = [Windows.Forms.TextFormatFlags]'NoPadding, WordBreak'
+
+# Draws one text; returns its height. align 'right' puts it against the right edge
+function Write-Text($g, $text, $font, $color, $x, $y, $w, $flags = $one) {
+    $size = [Windows.Forms.TextRenderer]::MeasureText($g, $text, $font, (New-Object Drawing.Size([int]$w, 2000)), $flags)
+    [Windows.Forms.TextRenderer]::DrawText($g, $text, $font, (New-Object Drawing.Rectangle([int]$x, [int]$y, [int]$w, $size.Height)), $color, $flags)
+    $size
 }
 
-function Update-Widget {
-    if ($shared.Error) { $ui.State.Text = 'retrying...'; $ui.Footer.Text = "Error: $($shared.Error)"; return }
+$form.Add_Paint({
+    param($s, $e)
+    $g = $e.Graphics
+    $left = 16 * $k; $width = $form.ClientSize.Width - 32 * $k; $y = 12 * $k
+    $y += (Write-Text $g $model $f11 $soft $left $y $width).Height
     $d = $shared.Data
-    if (-not $d) { return }
-    $ui.Watts.Text = '{0:0}' -f $d.total
-    $ui.State.Text = if ($d.onBattery) { 'on battery' } else { 'plugged in' }
-    $ui.TodayRs.Text = '{0}{1:0.00}' -f $rupee, $d.todayRs
-    $ui.TodayUnits.Text = '{0:0.000} units' -f $d.todayKwh
-    $ui.MonthRs.Text = '{0}{1:0.00}' -f $rupee, $d.monthRs
-    $ui.MonthUnits.Text = '{0:0.000} units' -f $d.monthKwh
-    $ui.Rows.Children.Clear()
-    Add-Row ('CPU  {0:0}%' -f $d.cpuPct) $d.cpuW
-    Add-Row ('Built-in GPU  {0:0}%' -f $d.intelPct) $d.igpuW
-    if ($d.hasNvidia) { Add-Row ('NVIDIA GPU  {0:0}%' -f $d.nvPct) $d.nvW }
-    if ($d.hasPanel) { Add-Row 'Laptop screen' $d.screenW }
-    Add-Row 'Memory, drives, board' $d.restW
-    foreach ($u in $d.usb) { Add-Row "USB: $($u.name)" $u.watts }
-    Add-Row 'Charger loss' $d.loss
-    foreach ($m in $d.monitors) { Add-Row $m.name $(if ($d.displayOn) { $m.watts } else { $d.asleepW }) }
-    foreach ($b in $d.bluetooth) { Add-Row "Bluetooth: $b" 'own power' }
-    $ui.Footer.Text = 'Estimate. {0}{1:0.00} per unit, {0}{2:0.00} per hour now' -f $rupee, $d.rate, ($d.total / 1000 * $d.rate)
-}
+    $watts = if ($d) { '{0:0}' -f $d.total } else { '--' }
+    $state = if ($shared.Error) { 'retrying...' } elseif (-not $d) { 'starting...' } elseif ($d.onBattery) { 'on battery' } else { 'plugged in' }
+    $big = Write-Text $g $watts $f38 $gold $left $y $width
+    $unit = Write-Text $g ' W' $fw $gold ($left + $big.Width) ($y + $big.Height - 30 * $k) $width
+    [void](Write-Text $g $state $f12 $soft ($left + $big.Width + $unit.Width + 10 * $k) ($y + $big.Height - 24 * $k) $width)
+    $y += $big.Height + 6 * $k
+    if ($d) {
+        $half = $width / 2
+        foreach ($c in @(@('Today', $d.todayRs, $d.todayKwh, 0), @('This month', $d.monthRs, $d.monthKwh, $half))) {
+            $cy = $y
+            $cy += (Write-Text $g $c[0] $f12 $soft ($left + $c[3]) $cy $half).Height
+            $cy += (Write-Text $g ('{0}{1:0.00}' -f $rupee, $c[1]) $f18 $ink ($left + $c[3]) $cy $half).Height
+            $cy += (Write-Text $g ('{0:0.000} units' -f $c[2]) $f12 $soft ($left + $c[3]) $cy $half).Height
+        }
+        $y = $cy + 8 * $k
+        $pen = New-Object Drawing.Pen($line, 1); $g.DrawLine($pen, $left, $y, $left + $width, $y); $pen.Dispose()
+        $y += 6 * $k
+        $rows = @(@(('CPU  {0:0}%' -f $d.cpuPct), $d.cpuW), @(('Built-in GPU  {0:0}%' -f $d.intelPct), $d.igpuW))
+        if ($d.hasNvidia) { $rows += , @(('NVIDIA GPU  {0:0}%' -f $d.nvPct), $d.nvW) }
+        if ($d.hasPanel) { $rows += , @('Laptop screen', $d.screenW) }
+        $rows += , @('Memory, drives, board', $d.restW)
+        foreach ($u in $d.usb) { $rows += , @("USB: $($u.name)", $u.watts) }
+        $rows += , @('Charger loss', $d.loss)
+        foreach ($m in $d.monitors) { $rows += , @($m.name, $(if ($d.displayOn) { $m.watts } else { $d.asleepW })) }
+        foreach ($b in $d.bluetooth) { $rows += , @("Bluetooth: $b", 'own power') }
+        foreach ($r in $rows) {
+            $value = if ($r[1] -is [string]) { $r[1] } else { '{0:0.0} W' -f $r[1] }
+            $vw = [Windows.Forms.TextRenderer]::MeasureText($g, $value, $f12, (New-Object Drawing.Size(2000, 100)), $one).Width
+            [void](Write-Text $g $value $f12 $ink ($left + $width - $vw) ($y + 1 * $k) $vw)
+            $y += (Write-Text $g $r[0] $f12 $ink $left ($y + 1 * $k) ($width - $vw - 8 * $k)).Height + 2 * $k
+        }
+        $y += 8 * $k
+        $foot = 'Estimate. {0}{1:0.00} per unit, {0}{2:0.00} per hour now' -f $rupee, $d.rate, ($d.total / 1000 * $d.rate)
+        $y += (Write-Text $g $foot $f11 $soft $left $y $width $wrap).Height
+    }
+    if ($shared.Error) { $y += (Write-Text $g "Error: $($shared.Error)" $f11 $soft $left ($y + 8 * $k) $width $wrap).Height + 8 * $k }
+    $g.DrawRectangle((New-Object Drawing.Pen($line, 1)), 0, 0, $form.ClientSize.Width - 1, $form.ClientSize.Height - 1)
+    # Fit the window to what was drawn; the next paint uses the new height
+    $want = [int]($y + 12 * $k)
+    if ([Math]::Abs($form.Height - $want) -gt 1) { $form.Height = $want }
+})
 
-$menu = New-Object Windows.Controls.ContextMenu
-$top = New-Object Windows.Controls.MenuItem; $top.Header = 'Keep on top of other windows'; $top.IsCheckable = $true
-$top.Add_Click({ $window.Topmost = $top.IsChecked })
-$settings = New-Object Windows.Controls.MenuItem; $settings.Header = 'Open settings (restart widget to apply)'
+$menu = New-Object Windows.Forms.ContextMenuStrip
+$dash = $menu.Items.Add('Open dashboard'); $dash.Add_Click({ Start-Process "$PSScriptRoot\Dashboard.html" })
+$top = $menu.Items.Add('Keep on top of other windows'); $top.CheckOnClick = $true
+$top.Add_Click({ $form.TopMost = $top.Checked })
+$settings = $menu.Items.Add('Open settings (restart widget to apply)')
 $settings.Add_Click({ Start-Process notepad.exe "`"$PSScriptRoot\config.json`"" })
-$dash = New-Object Windows.Controls.MenuItem; $dash.Header = 'Open dashboard'
-$dash.Add_Click({ Start-Process "$PSScriptRoot\Dashboard.html" })
-$close = New-Object Windows.Controls.MenuItem; $close.Header = 'Close widget'
-$close.Add_Click({ $window.Close() })
-foreach ($i in $dash, $top, $settings, $close) { [void]$menu.Items.Add($i) }
-$window.ContextMenu = $menu
+$close = $menu.Items.Add('Close widget'); $close.Add_Click({ $form.Close() })
+$form.ContextMenuStrip = $menu
 
-$area = [Windows.SystemParameters]::WorkArea
-$window.Left = $area.Right - 310; $window.Top = $area.Top + 20
-# DragMove throws if a quick click is already released, which would close the widget
-$window.Add_MouseLeftButtonDown({ try { $window.DragMove() } catch [InvalidOperationException] {} })
-$window.Add_SourceInitialized({ [PwNative]::Attach((New-Object Windows.Interop.WindowInteropHelper $window).Handle) })
+$area = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+$form.Left = $area.Right - $form.Width - [int](20 * $k); $form.Top = $area.Top + [int](20 * $k)
 
-$timer = New-Object Windows.Threading.DispatcherTimer
-$timer.Interval = [TimeSpan]::FromSeconds(2)
-$timer.Add_Tick({ Update-Widget })
+$timer = New-Object Windows.Forms.Timer
+$timer.Interval = 2000
+$timer.Add_Tick({ $form.Invalidate() })
 $timer.Start()
-[void]$window.ShowDialog()
+[void]$form.ShowDialog()
 
 $shared.Stop = $true
 [void]$job.AsyncWaitHandle.WaitOne(10000)
